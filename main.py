@@ -1,7 +1,9 @@
 import time
 from pathlib import Path
 import math
+from array import array
 
+import pygame
 import cv2
 import mediapipe as mp
 from mediapipe.tasks import python
@@ -21,6 +23,36 @@ CHORDS = {
     (True, True, False, False, True): "G",
 }
 
+# Her akoru oluşturan üç notanın MIDI numarası.
+CHORD_NOTES = {
+    "Am": (57, 60, 64),
+    "Bdim": (59, 62, 65),
+    "C": (60, 64, 67),
+    "Dm": (62, 65, 69),
+    "Em": (64, 67, 71),
+    "F": (65, 69, 72),
+    "G": (67, 71, 74),
+}
+
+
+def make_chord_sound(notes, sample_rate):
+    # İki saniyelik döngünün sonunda dalgalar başlangıca dönsün.
+    duration = 2
+    frequencies = [
+        round(440 * 2 ** ((note - 69) / 12) * duration) / duration
+        for note in notes
+    ]
+
+    samples = array("h")
+    for index in range(sample_rate * duration):
+        time_seconds = index / sample_rate
+        sample = sum(
+            math.sin(math.tau * frequency * time_seconds)
+            for frequency in frequencies
+        )
+        samples.append(int(2500 * sample))
+
+    return pygame.mixer.Sound(buffer=samples.tobytes())
 
 def joint_angle(start, joint, end):
     first = (start.x - joint.x, start.y - joint.y, start.z - joint.z)
@@ -86,7 +118,14 @@ def main():
         camera.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-
+        sample_rate = 44100
+        pygame.mixer.init(frequency=sample_rate, size=-16, channels=1)
+        chord_sounds = {
+            chord: make_chord_sound(notes, sample_rate)
+            for chord, notes in CHORD_NOTES.items()
+        }
+        playing_chord = None
+        playing_channel = None
         with vision.HandLandmarker.create_from_options(options) as tracker:
             last_timestamp_ms = -1
             stable_label = "Elini kameraya goster"
@@ -126,6 +165,24 @@ def main():
                     pending_since_ms = timestamp_ms
                 elif timestamp_ms - pending_since_ms >= 120:
                     stable_label = pending_label
+                next_chord = stable_label if stable_label in chord_sounds else None
+
+                if next_chord != playing_chord:
+                    if playing_channel is not None:
+                        playing_channel.fadeout(40)
+
+                    chord_channel = pygame.mixer.Channel(0)
+                next_chord = stable_label if stable_label in chord_sounds else None
+
+                if next_chord is None:
+                    if playing_chord is not None:
+                        chord_channel.fadeout(40)
+                elif next_chord != playing_chord or not chord_channel.get_busy():
+                    chord_channel.play(
+                        chord_sounds[next_chord], loops=-1, fade_ms=40
+                    )
+
+                playing_chord = next_chord    
                 cv2.rectangle(frame, (0, 0), (frame.shape[1], 80), (25, 25, 25), -1)
                 cv2.putText(
                     frame, stable_label, (15, 34),
@@ -142,7 +199,7 @@ def main():
     finally:
         camera.release()
         cv2.destroyAllWindows()
-
+        pygame.mixer.quit()
 
 if __name__ == "__main__":
     main()
