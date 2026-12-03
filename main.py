@@ -1,11 +1,11 @@
-import time
-from pathlib import Path
 import math
+import time
 from array import array
+from pathlib import Path
 
-import pygame
 import cv2
 import mediapipe as mp
+import pygame
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
@@ -54,6 +54,7 @@ def make_chord_sound(notes, sample_rate):
 
     return pygame.mixer.Sound(buffer=samples.tobytes())
 
+
 def joint_angle(start, joint, end):
     first = (start.x - joint.x, start.y - joint.y, start.z - joint.z)
     second = (end.x - joint.x, end.y - joint.y, end.z - joint.z)
@@ -73,7 +74,7 @@ def distance(first, second):
     )
 
 
-def open_fingers(hand):
+def open_fingers(hand, thumb_was_open):
     wrist = hand[0]
     index_base = hand[5]
     pinky_base = hand[17]
@@ -89,18 +90,21 @@ def open_fingers(hand):
         + (thumb_tip.y - index_base.y) * (index_base.y - pinky_base.y)
         + (thumb_tip.z - index_base.z) * (index_base.z - pinky_base.z)
     ) / palm_width**2
-    thumb_open = thumb_side > 0.15
+
+    # Açmak için daha yüksek, kapatmak için daha düşük eşik kullan.
+    thumb_threshold = 0.10 if thumb_was_open else 0.20
+    thumb_open = thumb_side > thumb_threshold
 
     fingers = []
     for base in (5, 9, 13, 17):
         middle_joint = hand[base + 1]
         tip = hand[base + 3]
-
         angle = joint_angle(hand[base], middle_joint, hand[base + 2])
         reach = distance(wrist, tip) - distance(wrist, middle_joint)
         fingers.append(angle > 140 and reach > 0.12 * palm_width)
 
     return (thumb_open, *fingers)
+
 
 def main():
     options = vision.HandLandmarkerOptions(
@@ -118,6 +122,7 @@ def main():
         camera.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+
         sample_rate = 44100
         pygame.mixer.init(frequency=sample_rate, size=-16, channels=1)
         chord_sounds = {
@@ -125,12 +130,15 @@ def main():
             for chord, notes in CHORD_NOTES.items()
         }
         playing_chord = None
-        playing_channel = None
+        chord_channel = pygame.mixer.Channel(0)
+
         with vision.HandLandmarker.create_from_options(options) as tracker:
             last_timestamp_ms = -1
             stable_label = "Elini kameraya goster"
-            pending_label = stable_label
-            pending_since_ms = -1
+            pending_pose = None
+            pending_since_ms = None
+            thumb_was_open = False
+
             while True:
                 success, frame = camera.read()
                 if not success:
@@ -149,7 +157,8 @@ def main():
 
                 if result.hand_world_landmarks:
                     hand = result.hand_world_landmarks[0]
-                    fingers = open_fingers(hand)
+                    fingers = open_fingers(hand, thumb_was_open)
+                    thumb_was_open = fingers[0]
 
                     if not any(fingers):
                         label = "Sessiz (yumruk)"
@@ -160,29 +169,33 @@ def main():
                     finger_status = "Parmaklar: " + " ".join(
                         "1" if is_open else "0" for is_open in fingers
                     )
-                if label != pending_label:
-                    pending_label = label
+
+                # Tanınmayan poz ve elin kaybolması aynı bekleme süresini kullanır.
+                recognized = label in chord_sounds or label == "Sessiz (yumruk)"
+                candidate = label if recognized else None
+
+                if pending_since_ms is None or candidate != pending_pose:
+                    pending_pose = candidate
                     pending_since_ms = timestamp_ms
-                elif timestamp_ms - pending_since_ms >= 120:
-                    stable_label = pending_label
-                next_chord = stable_label if stable_label in chord_sounds else None
 
-                if next_chord != playing_chord:
-                    if playing_channel is not None:
-                        playing_channel.fadeout(40)
+                hold_ms = 120 if recognized else 350
+                if timestamp_ms - pending_since_ms >= hold_ms:
+                    stable_label = label
+                    if not result.hand_world_landmarks:
+                        thumb_was_open = False
 
-                    chord_channel = pygame.mixer.Channel(0)
                 next_chord = stable_label if stable_label in chord_sounds else None
 
                 if next_chord is None:
                     if playing_chord is not None:
-                        chord_channel.fadeout(40)
+                        chord_channel.stop()
                 elif next_chord != playing_chord or not chord_channel.get_busy():
-                    chord_channel.play(
-                        chord_sounds[next_chord], loops=-1, fade_ms=40
-                    )
+                    chord_channel.play(chord_sounds[next_chord], loops=-1)
 
-                playing_chord = next_chord    
+                playing_chord = next_chord
+                channel_status = "aktif" if chord_channel.get_busy() else "bos"
+                finger_status += f" | Ses kanali: {channel_status}"
+
                 cv2.rectangle(frame, (0, 0), (frame.shape[1], 80), (25, 25, 25), -1)
                 cv2.putText(
                     frame, stable_label, (15, 34),
@@ -200,6 +213,7 @@ def main():
         camera.release()
         cv2.destroyAllWindows()
         pygame.mixer.quit()
+
 
 if __name__ == "__main__":
     main()
